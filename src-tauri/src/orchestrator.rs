@@ -31,6 +31,7 @@ use crate::branding;
 use crate::logging::hub::{self, LogConfig};
 use crate::logging::ingest::{self, Stream};
 use crate::logging::{redact, Level, LogEvent};
+use crate::sync::token::mint_service_token;
 
 pub(crate) const BACKEND_PORT: u16 = 8080;
 pub(crate) const LOOPBACK: &str = "127.0.0.1";
@@ -346,13 +347,22 @@ fn sync_render_assets(
 /// One HTTP GET over a fresh TCP connection; true only on a `200` status
 /// line. Both services bind their port only after they are fully ready
 /// (document-server after the Typst warm-up, backend after seeding), so
-/// this doubles as a "startup finished" signal.
-async fn http_ok(port: u16, path: &str) -> bool {
+/// this doubles as a "startup finished" signal. With `jwt_secret` it sends a
+/// service token signed with it, which only the service holding the same
+/// secret accepts.
+async fn http_ok(port: u16, path: &str, jwt_secret: Option<&str>) -> bool {
     let Ok(mut stream) = tokio::net::TcpStream::connect((LOOPBACK, port)).await else {
         return false;
     };
-    let req =
-        format!("GET {path} HTTP/1.0\r\nHost: {LOOPBACK}:{port}\r\nConnection: close\r\n\r\n");
+    let auth = jwt_secret
+        .map(|secret| {
+            let token = mint_service_token(secret, chrono::Utc::now().timestamp());
+            format!("Authorization: Bearer {token}\r\n")
+        })
+        .unwrap_or_default();
+    let req = format!(
+        "GET {path} HTTP/1.0\r\nHost: {LOOPBACK}:{port}\r\n{auth}Connection: close\r\n\r\n"
+    );
     if stream.write_all(req.as_bytes()).await.is_err() {
         return false;
     }
@@ -366,13 +376,19 @@ async fn http_ok(port: u16, path: &str) -> bool {
     }
 }
 
-async fn wait_healthy(name: &str, port: u16, path: &str, timeout: Duration) -> Result<(), String> {
+async fn wait_healthy(
+    name: &str,
+    port: u16,
+    path: &str,
+    jwt_secret: Option<&str>,
+    timeout: Duration,
+) -> Result<(), String> {
     let started = Instant::now();
     let deadline = started + timeout;
     let mut attempts = 0u32;
     loop {
         attempts += 1;
-        if http_ok(port, path).await {
+        if http_ok(port, path, jwt_secret).await {
             LogEvent::shell("sidecar", "ready")
                 .msg(format!("{name} is ready on {LOOPBACK}:{port}"))
                 .data(json!({
@@ -388,7 +404,9 @@ async fn wait_healthy(name: &str, port: u16, path: &str, timeout: Duration) -> R
                 .data(json!({ "sidecar": name, "port": port, "attempts": attempts, "timeout_s": timeout.as_secs() }))
                 .emit();
             return Err(format!(
-                "{name} did not become healthy on {LOOPBACK}:{port} within {}s",
+                "{name} did not become healthy on {LOOPBACK}:{port} within {}s. If another \
+                 program uses port {port} (a Docker backend, for example), close it and open \
+                 the app again.",
                 timeout.as_secs()
             ));
         }
@@ -504,6 +522,9 @@ pub struct SidecarSpec {
     /// `None` = per-launch free port (`SidecarCtx::document_server_port`).
     pub port: Option<u16>,
     pub health_path: &'static str,
+    /// `true` when the health check must prove the answer comes from this
+    /// launch's own service: the port is fixed, so another program may hold it.
+    pub health_needs_token: bool,
     pub health_timeout: Duration,
     /// Working directory under `db/`.
     pub cwd: &'static str,
@@ -517,6 +538,7 @@ pub const SIDECARS: &[SidecarSpec] = &[
         source: "document-server",
         port: None,
         health_path: "/api/health",
+        health_needs_token: false,
         health_timeout: Duration::from_secs(45),
         cwd: "document-server",
         envs: |c| {
@@ -542,7 +564,8 @@ pub const SIDECARS: &[SidecarSpec] = &[
         bin: "simplebash-backend",
         source: "backend",
         port: Some(BACKEND_PORT),
-        health_path: "/api/health",
+        health_path: "/api/sync/state",
+        health_needs_token: true,
         health_timeout: Duration::from_secs(60),
         cwd: "backend",
         envs: |c| {
@@ -754,8 +777,8 @@ pub async fn run(app: AppHandle) -> Result<(), String> {
         .set_document_server_port(ctx.document_server_port);
 
     for spec in SIDECARS {
-        // Something else on this port (a Docker backend on :8080, say) would also answer
-        // the health check below, so say so in the log. Never block startup over it.
+        // Something else may already hold this port (a Docker backend on :8080, say). The
+        // health check below only accepts our own service, so just say so in the log.
         let port = spec.port_in(&ctx);
         if tokio::net::TcpStream::connect((LOOPBACK, port))
             .await
@@ -771,7 +794,17 @@ pub async fn run(app: AppHandle) -> Result<(), String> {
         }
         let child = spawn_sidecar(&app, spec, &ctx)?;
         app.state::<Sidecars>().push(spec.bin, child);
-        wait_healthy(spec.source, port, spec.health_path, spec.health_timeout).await?;
+        let jwt_secret = spec
+            .health_needs_token
+            .then_some(ctx.secrets.jwt_secret.as_str());
+        wait_healthy(
+            spec.source,
+            port,
+            spec.health_path,
+            jwt_secret,
+            spec.health_timeout,
+        )
+        .await?;
     }
 
     reveal_main_window(&app)?;
@@ -1078,5 +1111,51 @@ pub(crate) mod tests {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// A Docker backend on the same port answers HTTP too, but signs with another secret: the
+    /// startup check must keep waiting for the service that holds this install's secret.
+    #[tokio::test]
+    async fn startup_check_accepts_only_the_backend_holding_this_installs_secret() {
+        let spec = SIDECARS
+            .iter()
+            .find(|spec| spec.source == "backend")
+            .expect("the backend sidecar is declared");
+        assert!(spec.health_needs_token);
+        // The backend only starts listening once a document-server has answered it.
+        let document_server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/api/health"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&document_server)
+            .await;
+        let work = tempfile::tempdir().unwrap();
+        let backend = StagedBackend::spawn(
+            work.path(),
+            &[("DOCUMENT_SERVER_URL", document_server.uri())],
+        );
+        let port = backend
+            .base_url
+            .rsplit(':')
+            .next()
+            .and_then(|port| port.parse().ok())
+            .expect("the base URL ends in the port");
+        let check = |secret: &'static str, timeout| {
+            wait_healthy(spec.source, port, spec.health_path, Some(secret), timeout)
+        };
+
+        wait_healthy(
+            spec.source,
+            port,
+            spec.health_path,
+            Some(&backend.jwt_secret),
+            spec.health_timeout,
+        )
+        .await
+        .expect("the backend with this secret is accepted");
+
+        let err = check("another-installs-secret", Duration::from_secs(1))
+            .await
+            .expect_err("a backend with another secret is not ours");
+        assert!(err.contains(&format!("port {port}")), "{err}");
     }
 }

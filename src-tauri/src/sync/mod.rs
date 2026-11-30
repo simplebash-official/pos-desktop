@@ -58,7 +58,7 @@ mod http;
 mod live;
 mod packages;
 mod state;
-mod token;
+pub(crate) mod token;
 
 use std::path::PathBuf;
 use std::sync::Arc;
