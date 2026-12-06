@@ -755,12 +755,23 @@ mod tests {
         let _guard = hub_test_lock();
         let hub = init();
         hub.set_mode(Some(LogMode::Off));
+        // The flood test leaves a backlog the writer thread is still draining; draining
+        // counts drops and releases queued bytes, which would skew the comparison below.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while hub.counters().queued_bytes > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "backlog never drained"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let before = hub.counters();
         for _ in 0..100 {
             hub.emit(big_event(16));
         }
         let after = hub.counters();
-        assert_eq!(after.dropped, before.dropped, "Off must not count drops");
+        // The writer's periodic tick resets the drop count, so it may only go down.
+        assert!(after.dropped <= before.dropped, "Off must not count drops");
         assert_eq!(
             after.queued_bytes, before.queued_bytes,
             "Off must not queue"
