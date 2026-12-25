@@ -16,7 +16,7 @@ fn sensitive_key_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(password|passwd|pwd|secret|token|authorization|cookie|api[_-]?key|jwt|cvv|card_?number|otp|proof|\bpin\b|^pin$|_pin$|pin_code|pincode|device[_-]?code|^payload$|^changes$|^records?$)",
+            r"(?i)(password|passwd|pwd|secret|token|authorization|cookie|api[_-]?key|jwt|cvv|card_?number|otp|proof|\bpin\b|pin$|pin_code|pincode|device[_-]?code|^payload$|^changes$|^records?$)",
         )
         .unwrap()
     })
@@ -139,6 +139,15 @@ mod tests {
         assert_eq!(v["items"][0]["card_number"], REDACTED);
         assert_eq!(v["items"][0]["qty"], 2);
         assert_eq!(v["env"]["JWT_SECRET"], REDACTED);
+    }
+
+    #[test]
+    fn masks_a_manager_pin_however_the_key_is_spelled() {
+        for key in ["managerPin", "newPin", "currentPin", "pin", "manager_pin"] {
+            let mut v = json!({ key: "4821" });
+            redact_value(&mut v);
+            assert_eq!(v[key], REDACTED, "{key}");
+        }
     }
 
     #[test]
